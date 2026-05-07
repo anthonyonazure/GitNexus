@@ -708,9 +708,26 @@ export const batchInsertNodesToLbug = async (
     return `'${String(v).replace(/\\/g, '\\\\').replace(/'/g, "''").replace(/\n/g, '\\n').replace(/\r/g, '\\r')}'`;
   };
 
-  // Open a single connection for all inserts
+  // Open a single connection for all inserts. Load FTS/VECTOR
+  // extensions on this fresh connection — without them, MERGE/CREATE
+  // against any FTS-indexed table fails with `Binder exception:
+  // Trying to insert into an index on table X but its extension is not
+  // loaded.` The full-rebuild path attaches FTS indexes after the
+  // initial bulk load, so every subsequent writer (Phase B/C apply,
+  // future incremental tools) must re-load the extension on its own
+  // connection. Use `load-only` so we never block on a network INSTALL.
   const tempHandle = await openLbugConnection(lbug, dbPath);
   const tempConn = tempHandle.conn;
+  try {
+    await loadFTSExtension(tempConn, { policy: 'load-only' });
+  } catch {
+    /* FTS may be unavailable on this platform — let the inserts surface the precise error */
+  }
+  try {
+    await loadVectorExtension(tempConn, { policy: 'load-only' });
+  } catch {
+    /* same — VECTOR is platform-gated */
+  }
 
   let inserted = 0;
   let failed = 0;
@@ -746,7 +763,13 @@ export const batchInsertNodesToLbug = async (
         await tempConn.query(query);
         inserted++;
       } catch (e: any) {
-        // Don't console.error here - it corrupts MCP JSON-RPC on stderr
+        // Don't console.error here - it corrupts MCP JSON-RPC on stderr.
+        // Set GITNEXUS_INCREMENTAL_DEBUG=1 to surface the underlying error
+        // (binder exceptions, schema mismatches) on stderr — used during
+        // Phase B/C bring-up to diagnose the FTS-extension load order.
+        if (process.env.GITNEXUS_INCREMENTAL_DEBUG) {
+          process.stderr.write(`[insert-fail] ${label}: ${e?.message ?? e}\n`);
+        }
         failed++;
       }
     }
@@ -1165,6 +1188,99 @@ export const deleteNodesForFile = async (
     // Close per-query connection if used
     if (tempHandle) await closeLbugConnection(tempHandle);
   }
+};
+
+/**
+ * Phase B incremental indexing: bulk-insert relationships via per-row
+ * MATCH-CREATE Cypher.
+ *
+ * Mirrors the fallback path used inside `loadGraphToLbug` (the path that
+ * runs when bulk COPY fails) but exposed as a public, dbPath-driven
+ * function so the incremental orchestrator can call it after a scoped
+ * partial pipeline has produced new edges. Unlike `loadGraphToLbug`,
+ * this function does NOT clear or recreate any tables — it strictly
+ * adds edges into the existing graph.
+ *
+ * Edges whose source or target node does not exist (e.g. cross-file
+ * imports into changed files where the importer was not in the change
+ * set) are silently dropped. This is the documented Phase B staleness
+ * trade-off: cross-file edges to changed files are lost until the next
+ * full re-index. See `ARCHITECTURE.md` and the `--incremental --apply`
+ * flag documentation.
+ *
+ * Each insert is its own statement so failure isolation is per-row;
+ * counts are returned for observability.
+ */
+export const batchInsertRelsToLbug = async (
+  rels: Array<{
+    sourceId: string;
+    targetId: string;
+    type: string;
+    confidence?: number;
+    reason?: string;
+    step?: number;
+  }>,
+  dbPath: string,
+): Promise<{ inserted: number; skipped: number }> => {
+  if (rels.length === 0) return { inserted: 0, skipped: 0 };
+
+  const validTables = new Set<string>(NODE_TABLES as readonly string[]);
+  const getNodeLabel = (nodeId: string): string => {
+    if (nodeId.startsWith('comm_')) return 'Community';
+    if (nodeId.startsWith('proc_')) return 'Process';
+    return nodeId.split(':')[0];
+  };
+  const esc = (s: string) =>
+    s.replace(/\\/g, '\\\\').replace(/'/g, "''").replace(/\n/g, '\\n').replace(/\r/g, '\\r');
+
+  const tempHandle = await openLbugConnection(lbug, dbPath);
+  // Same FTS/VECTOR extension dance as `batchInsertNodesToLbug` — see
+  // its comment for the binder-exception failure mode this prevents.
+  // MATCH-CREATE on FTS-indexed source/target tables triggers the same
+  // index-write path that requires the extension to be loaded.
+  try {
+    await loadFTSExtension(tempHandle.conn, { policy: 'load-only' });
+  } catch {
+    /* let inserts surface precise error if FTS missing */
+  }
+  try {
+    await loadVectorExtension(tempHandle.conn, { policy: 'load-only' });
+  } catch {
+    /* same */
+  }
+
+  let inserted = 0;
+  let skipped = 0;
+  try {
+    for (const rel of rels) {
+      const fromLabel = getNodeLabel(rel.sourceId);
+      const toLabel = getNodeLabel(rel.targetId);
+      if (!validTables.has(fromLabel) || !validTables.has(toLabel)) {
+        skipped++;
+        continue;
+      }
+      try {
+        const confidence = rel.confidence ?? 1.0;
+        const step = rel.step ?? 0;
+        const reason = rel.reason ?? '';
+        await tempHandle.conn.query(`
+          MATCH (a:${escapeTableName(fromLabel)} {id: '${esc(rel.sourceId)}'}),
+                (b:${escapeTableName(toLabel)} {id: '${esc(rel.targetId)}'})
+          CREATE (a)-[:${REL_TABLE_NAME} {type: '${esc(rel.type)}', confidence: ${confidence}, reason: '${esc(reason)}', step: ${step}}]->(b)
+        `);
+        inserted++;
+      } catch {
+        // MATCH found nothing (target node not in graph) or duplicate
+        // edge constraint — both expected on incremental updates with
+        // accepted staleness. Log silently via the count.
+        skipped++;
+      }
+    }
+  } finally {
+    await closeLbugConnection(tempHandle);
+  }
+
+  return { inserted, skipped };
 };
 
 export const getEmbeddingTableName = (): string => EMBEDDING_TABLE_NAME;

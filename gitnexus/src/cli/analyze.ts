@@ -147,6 +147,22 @@ export interface AnalyzeOptions {
   embeddingBatchSize?: string;
   embeddingSubBatchSize?: string;
   embeddingDevice?: string;
+  /**
+   * Phase A of incremental indexing. When set, the analyzer detects which
+   * files changed since the indexed `lastCommit`, logs a verdict, and
+   * persists the change set to `.gitnexus/incremental-trace.json`. The
+   * full pipeline still runs in Phase A — this flag is instrumentation
+   * only, laying groundwork for Phases B-D.
+   */
+  incremental?: boolean;
+  /**
+   * Phase B: with `--incremental`, surgically delete-and-reparse the
+   * change set instead of running a full rebuild. Acceptance: cross-file
+   * edges to changed files may be stale until the next full re-index.
+   */
+  apply?: boolean;
+  /** Override the default 50-file threshold for incremental eligibility. */
+  incrementalThreshold?: string;
 }
 
 export const analyzeCommand = async (inputPath?: string, options?: AnalyzeOptions) => {
@@ -417,6 +433,11 @@ export const analyzeCommand = async (inputPath?: string, options?: AnalyzeOption
         // be able to accept the duplicate name without also paying the
         // cost of a full pipeline re-index. See #829 review round 2.
         allowDuplicateName: options?.allowDuplicateName,
+        incremental: options?.incremental,
+        incrementalApply: options?.apply,
+        incrementalThreshold: options?.incrementalThreshold
+          ? Number(options.incrementalThreshold)
+          : undefined,
       },
       {
         onProgress: (_phase, percent, message) => {

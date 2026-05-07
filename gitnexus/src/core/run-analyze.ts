@@ -96,6 +96,25 @@ export interface AnalyzeOptions {
    * of a pipeline re-index.
    */
   allowDuplicateName?: boolean;
+  /**
+   * Phase A of incremental indexing — instrumentation only. When true,
+   * the orchestrator runs the change detector before the pipeline,
+   * logs the verdict via `callbacks.onLog`, and writes the trace to
+   * `.gitnexus/incremental-trace.json`. The full pipeline still runs
+   * regardless of the verdict in Phase A. Phases B-D will use the same
+   * trace shape to drive actual graph mutation.
+   */
+  incremental?: boolean;
+  /**
+   * Phase B of incremental indexing — surgical apply. When true together
+   * with `incremental`, the orchestrator skips the full pipeline whenever
+   * the change-detector returns an `eligible` verdict and instead calls
+   * `applyIncrementalUpdate` to delete + re-parse only the changed files.
+   * The user accepts cross-file edge staleness as a documented trade-off.
+   */
+  incrementalApply?: boolean;
+  /** Override the default 50-file threshold for incremental eligibility. */
+  incrementalThreshold?: number;
 }
 
 export interface AnalyzeResult {
@@ -175,6 +194,96 @@ export async function runFullAnalysis(
   const repoHasGit = hasGitDir(repoPath);
   const currentCommit = repoHasGit ? getCurrentCommit(repoPath) : '';
   const existingMeta = await loadMeta(storagePath);
+
+  // ── Incremental change detection (Phase A + Phase B) ──────────────
+  // Run before the early-return so users who pass `--incremental` on a
+  // clean repo still see the trace ("0 files changed, no rebuild
+  // needed"). The detector itself is git-only, so it's a no-op when the
+  // folder isn't a git repo.
+  if (options.incremental && repoHasGit) {
+    try {
+      const { detectChanges, persistTrace, formatDecision } = await import(
+        './incremental/change-detector.js'
+      );
+      const changeSet = detectChanges(repoPath, existingMeta?.lastCommit ?? '', {
+        threshold: options.incrementalThreshold,
+      });
+      const phase = options.incrementalApply && changeSet.decision.eligible ? 'B' : 'A';
+      log(`Incremental (Phase ${phase}): ${formatDecision(changeSet.decision)}`);
+      if (changeSet.changes.length > 0) {
+        const preview = changeSet.changes.slice(0, 5).map((c) => `${c.kind} ${c.path}`);
+        log(
+          `Incremental: changed files (${changeSet.changes.length} total): ` +
+            preview.join(', ') +
+            (changeSet.changes.length > 5 ? ', …' : ''),
+        );
+      }
+      await persistTrace(storagePath, changeSet, phase);
+      log(`Incremental: trace written to ${storagePath}/incremental-trace.json`);
+
+      // Phase B: surgical apply.
+      // Pre-conditions:
+      //   1. user passed --apply
+      //   2. detector says eligible (small diff, no config bailout, etc.)
+      //   3. there is a prior index (existingMeta exists)
+      //   4. caller is not also forcing a full rebuild (`--force` wins)
+      if (
+        options.incrementalApply &&
+        changeSet.decision.eligible &&
+        existingMeta &&
+        !options.force
+      ) {
+        const { applyIncrementalUpdate } = await import('./incremental/apply.js');
+        try {
+          const applyResult = await applyIncrementalUpdate(
+            repoPath,
+            changeSet,
+            {
+              registryName: options.registryName,
+              allowDuplicateName: options.allowDuplicateName,
+              // Phase C uses the same threshold the user already
+              // configured for change-detection eligibility.
+              expansionThreshold: options.incrementalThreshold,
+            },
+            { onProgress: progress, onLog: log },
+          );
+          if (applyResult.reverseImportExpansion.expansionApplied) {
+            log(
+              `Phase C: reverse-import expansion re-parsed ` +
+                `${applyResult.reverseImportExpansion.importersAdded} importer file(s); ` +
+                `cross-file edges to changed files are fresh.`,
+            );
+          } else if (applyResult.staleness.crossFileTargetsAffected.length > 0) {
+            log(
+              `Phase B WARNING: cross-file edges TO ${applyResult.staleness.crossFileTargetsAffected.length} ` +
+                `changed file(s) may be stale until next full re-index. Run \`gitnexus analyze --force\` ` +
+                `when authoritative cross-file results are needed.`,
+            );
+          }
+          await ensureGitNexusIgnored(repoPath);
+          return {
+            repoName: applyResult.repoName,
+            repoPath,
+            stats: {
+              ...(existingMeta.stats ?? {}),
+              nodes: applyResult.stats.nodes,
+              edges: applyResult.stats.edges,
+            },
+          };
+        } catch (err: any) {
+          // Apply failure must NOT silently degrade — log loudly and
+          // fall through to the full rebuild so the user gets a
+          // correct, current index.
+          log(
+            `Phase B apply failed (${err?.message ?? err}); falling back to full rebuild.`,
+          );
+        }
+      }
+    } catch (err: any) {
+      // Detector itself must never block the pipeline.
+      log(`Incremental: detector failed (${err?.message ?? err}); proceeding with full rebuild.`);
+    }
+  }
 
   // ── Early-return: already up to date ──────────────────────────────
   if (existingMeta && !options.force && existingMeta.lastCommit === currentCommit) {
@@ -485,6 +594,21 @@ export async function runFullAnalysis(
       },
     };
     await saveMeta(storagePath, meta);
+
+    // Persist the reverse-import map so the next `analyze --incremental --apply`
+    // can expand the change set by reverse-importer closure (Phase C).
+    // Best-effort: failure here must not break the rebuild.
+    try {
+      const { buildImportMap, saveImportMap } = await import('./incremental/import-map.js');
+      const importMap = buildImportMap(pipelineResult.graph);
+      await saveImportMap(storagePath, importMap);
+      log(
+        `Phase C: import map written (${Object.keys(importMap.byImported).length} imported file(s) tracked)`,
+      );
+    } catch (err: any) {
+      log(`Phase C: import map write failed (${err?.message ?? err}); incremental --apply will fall back to Phase B staleness warning.`);
+    }
+
     // Forward the --name alias and the registry-collision bypass bit.
     // `allowDuplicateName` is its own concern — independent from the
     // pipeline `force` above. The CLI maps it from

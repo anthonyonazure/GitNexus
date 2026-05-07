@@ -52,6 +52,20 @@ program
   )
   .option('-v, --verbose', 'Enable verbose ingestion warnings (default: false)')
   .option(
+    '--incremental',
+    'Detect changed files since last index, log verdict, persist trace ' +
+      'to .gitnexus/incremental-trace.json. Without --apply, runs Phase A (instrumentation only).',
+  )
+  .option(
+    '--apply',
+    'Phase B: with --incremental, surgically delete + re-parse only the changed files instead ' +
+      'of a full rebuild. WARNING: cross-file edges to changed files may be stale until next full re-index.',
+  )
+  .option(
+    '--incremental-threshold <n>',
+    'Maximum changed-file count before incremental falls back to full rebuild (default: 50).',
+  )
+  .option(
     '--max-file-size <kb>',
     'Skip files larger than this (KB). Default: 512. Hard cap: 32768 (tree-sitter limit).',
   )
@@ -76,6 +90,23 @@ program
       '     `!__tests__/` to index a directory that is auto-filtered by default (#771).',
   )
   .action(createLazyAction(() => import('./analyze.js'), 'analyzeCommand'));
+
+program
+  .command('discover [path]')
+  .description(
+    'Find git repositories in subdirectories; optionally batch-analyze them',
+  )
+  .option('--analyze', 'Index every found repo sequentially')
+  .option('--select', 'Interactive checkbox prompt to pick which repos to analyze')
+  .option('--json', 'Emit the discovered repo list as JSON (machine-readable)')
+  .option('--max-depth <n>', `Subdirectory depth to scan (default: 3)`)
+  .option('-f, --force', 'Forwarded to analyze: force full re-index')
+  .option(
+    '--embeddings [limit]',
+    'Forwarded to analyze: enable embedding generation. Optional [limit] sets the node cap.',
+  )
+  .option('--max-file-size <kb>', 'Forwarded to analyze: large-file skip threshold (KB).')
+  .action(createLazyAction(() => import('./discover.js'), 'discoverCommand'));
 
 program
   .command('index [path...]')
