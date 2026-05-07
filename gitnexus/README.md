@@ -157,6 +157,15 @@ gitnexus analyze --skip-agents-md  # Preserve custom AGENTS.md/CLAUDE.md gitnexu
 gitnexus analyze --verbose       # Log skipped files when parsers are unavailable
 gitnexus analyze --max-file-size 1024  # Skip files larger than N KB (default: 512, cap: 32768)
 gitnexus analyze --worker-timeout 60  # Increase worker idle timeout for slow parses
+gitnexus analyze --incremental                # Detect changed files and persist a trace (Phase A — instrumentation only)
+gitnexus analyze --incremental --apply        # Surgically re-parse only changed files + their importers (Phase B/C)
+gitnexus analyze --incremental-threshold 100  # Max changed-file count before falling back to full rebuild (default: 50)
+
+gitnexus discover [path]                      # Find git repositories under [path]
+gitnexus discover [path] --analyze            # Index every found repo sequentially
+gitnexus discover [path] --select             # Arrow-key checkbox to pick which repos to analyze
+gitnexus discover [path] --json               # Machine-readable list of found repos
+gitnexus discover [path] --max-depth 5        # Subdirectory depth to scan (default: 3)
 gitnexus mcp                     # Start MCP server (stdio) — serves all indexed repos
 gitnexus serve                   # Start local HTTP server (multi-repo) for web UI
 gitnexus index                   # Register an existing .gitnexus/ folder into the global registry

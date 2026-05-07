@@ -744,10 +744,11 @@ The wiki generator reads the indexed graph structure, groups files into modules 
 
 - [ ] **LLM Cluster Enrichment** — Semantic cluster names via LLM API
 - [ ] **AST Decorator Detection** — Parse @Controller, @Get, etc.
-- [ ] **Incremental Indexing** — Only re-index changed files
 
 ### Recently Completed
 
+- [X] **Incremental Indexing** — `analyze --incremental --apply` re-parses only the changed files and their reverse-import closure ([docs](gitnexus/docs/incremental-indexing.md))
+- [X] **Sub-repo Discovery** — `gitnexus discover [path]` finds git repos in subdirectories and batch-indexes them (interactive `--select` or `--analyze`)
 - [X] Constructor-Inferred Type Resolution, `self`/`this` Receiver Mapping
 - [X] Wiki Generation, Multi-File Rename, Git-Diff Impact Analysis
 - [X] Process-Grouped Search, 360-Degree Context, Claude Code Hooks
