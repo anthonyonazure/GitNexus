@@ -106,6 +106,10 @@ program
     'Forwarded to analyze: enable embedding generation. Optional [limit] sets the node cap.',
   )
   .option('--max-file-size <kb>', 'Forwarded to analyze: large-file skip threshold (KB).')
+  .option(
+    '--skip-agents-md',
+    'Forwarded to analyze: do not rewrite AGENTS.md/CLAUDE.md or install skill files in each repo. Recommended when batch-indexing many repos.',
+  )
   .action(createLazyAction(() => import('./discover.js'), 'discoverCommand'));
 
 program

@@ -80,6 +80,13 @@ export interface DiscoverOptions {
   force?: boolean;
   embeddings?: boolean | string;
   maxFileSize?: string;
+  /**
+   * Forwarded to analyze. When batch-indexing many repos under `~`, you
+   * usually don't want gitnexus rewriting the AGENTS.md / CLAUDE.md
+   * gitnexus block or installing skill files into every repo it
+   * touches. Setting this skips those side effects across the batch.
+   */
+  skipAgentsMd?: boolean;
 }
 
 interface FoundRepo {
@@ -165,6 +172,7 @@ async function analyzeOne(
         force: options.force,
         embeddings: embeddingsEnabled,
         embeddingsNodeLimit,
+        skipAgentsMd: options.skipAgentsMd,
       },
       {
         onProgress: (_phase, percent, message) => {
